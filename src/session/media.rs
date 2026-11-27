@@ -379,6 +379,21 @@ pub(super) fn video_rx(
                     if bad.is_power_of_two() {
                         tracing::debug!("{bad} undecryptable video packets");
                     }
+                    // What they are: resends of NACKed packets in another
+                    // form (RFC 4588) would explain resends that never
+                    // arrive. The plain RTP header, for the first few.
+                    if bad <= 32 && n >= 12 {
+                        let ssrc = u32::from_be_bytes(pkt[8..12].try_into().unwrap());
+                        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+                        tracing::debug!(
+                            "undecryptable: {n} bytes, first byte {:#04x}, pt {}, ssrc {ssrc:#010x} \
+                             (a tile: {}), seq {seq} (NACKed: {})",
+                            pkt[0],
+                            pkt[1] & 0x7f,
+                            tiles.tile_of(ssrc).is_some(),
+                            nacked.contains_key(&(ssrc, seq)),
+                        );
+                    }
                 }
             }
             Err(e) if is_timeout(&e) => {}
