@@ -796,6 +796,14 @@ fn run(
     }
     if let Some(path) = cfg.stats_json.clone() {
         let shared = shared.clone();
+        // Display 2's metrics go to a file of their own next to it.
+        if let Some(second) = shared.second() {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            let path2 = path.with_file_name(format!("{stem}-display2{ext}"));
+            let sh = second.shared.clone();
+            spawn(threads, "stats-json2", move || metrics::writer(sh, path2));
+        }
         spawn(threads, "stats-json", move || metrics::writer(shared, path));
     }
 
