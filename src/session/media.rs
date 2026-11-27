@@ -1233,6 +1233,10 @@ const AUDIO_PT: u8 = 101;
 /// pointless (and ignored) then.
 const IDLE_AFTER_MS: u64 = 1500;
 const STALL_KEYFRAME_MS: u64 = 3000;
+/// Waiting for a keyframe after a loss this long: ask again. The host
+/// sometimes does not answer the first request (seen 2026-11-27: the whole
+/// display frozen for 3 s, until the stall request); ask every tick.
+const AWAIT_KEYFRAME_RETRY_MS: u64 = 400;
 const STALL_KEYFRAME_EVERY: Duration = Duration::from_millis(1500);
 const STALL_RESET_MS: u64 = 8000;
 
@@ -1419,6 +1423,13 @@ impl FeedbackSender {
     fn check_stall(&mut self, dec: &Sender<DecoderMsg>) {
         let flowing = self.shared.since_ms(&self.shared.last_video_packet) < IDLE_AFTER_MS;
         let stalled = self.shared.since_ms(&self.shared.last_frame);
+        if flowing
+            && (AWAIT_KEYFRAME_RETRY_MS..STALL_KEYFRAME_MS).contains(&stalled)
+            && self.shared.metrics.awaiting_idr.load(Ordering::Relaxed)
+        {
+            tracing::debug!("still waiting for a keyframe after {stalled} ms; asking again");
+            self.keyframe(None, KeyframeCause::Stall);
+        }
         if !flowing || stalled < STALL_KEYFRAME_MS || self.shared.tile_ssrcs.lock().is_empty() {
             self.stall_reset_done = false;
             return;
