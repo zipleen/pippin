@@ -225,6 +225,9 @@ pub struct Shared {
     /// since the video receiver last logged it.
     recovered_damaged: AtomicU32,
     canvas: Mutex<Option<(u32, u32)>>,
+    /// This stream's own picture size, from the host's answer. With two
+    /// displays `canvas` is both; this is one display.
+    answer: Mutex<Option<(u32, u32)>>,
     /// DisplayInfo2 screen flags from the host (`SessionFlags`); bit 31 set
     /// once known.
     session_flags: AtomicU32,
@@ -280,6 +283,7 @@ impl Shared {
             rtt: Mutex::new(None),
             recovered_damaged: AtomicU32::new(0),
             canvas: Mutex::new(None),
+            answer: Mutex::new(None),
             session_flags: AtomicU32::new(0),
             connecting: Mutex::new(None),
             udp: Mutex::new(Vec::new()),
@@ -339,6 +343,10 @@ impl Shared {
                 flags & (SessionFlags::LOGIN_WINDOW | SessionFlags::LOCK_SCREEN) != 0,
             );
         }
+    }
+
+    pub(crate) fn set_answer(&self, w: u32, h: u32) {
+        *self.answer.lock() = Some((w, h));
     }
 
     fn set_canvas(&self, w: u32, h: u32) {
@@ -412,6 +420,20 @@ impl Session {
             1 => self.shared.second().map(|s| &*s.shared.frames),
             _ => None,
         }
+    }
+
+    /// Display `index` alone (0 or 1): its picture size and tile count,
+    /// `(width, height, tiles)`, from the host's last answer. Two displays
+    /// can differ (the user picks each one's mode); the canvas is both side
+    /// by side.
+    pub fn display_canvas(&self, index: usize) -> Option<(u32, u32, u32)> {
+        let shared = match index {
+            0 => &self.shared,
+            1 => &self.shared.second()?.shared,
+            _ => return None,
+        };
+        let (w, h) = (*shared.answer.lock())?;
+        Some((w, h, shared.tiles.load(Ordering::Relaxed)))
     }
 
     pub fn decoder(&self) -> &'static str {
@@ -700,6 +722,7 @@ fn run(
         if displays == 1 {
             shared.set_canvas(c.width, c.height);
         }
+        shared.set_answer(c.width, c.height);
         shared.metrics.set_answer_ltrp(c.ltrp);
     }
     // We write to the host every tick (cursor poll), so a host that went to
@@ -738,6 +761,9 @@ fn run(
         let sink: Arc<dyn EventSink> = Arc::new(SecondSink(shared.sink.clone()));
         let second = Arc::new(Shared::new(sink, shared.op.clone(), Some(shared.clone()), Some(v2.ssrc)));
         let _ = second.control.set(control.clone());
+        if let Some(c) = neg.canvas2 {
+            second.set_answer(c.width, c.height);
+        }
         let (fb_tx2, fb_rx2) = crossbeam_channel::unbounded();
         let (dec_tx2, dec_rx2) = crossbeam_channel::bounded(256);
         {

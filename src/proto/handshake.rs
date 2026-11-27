@@ -62,6 +62,8 @@ pub struct Negotiated {
     pub record_key: [u8; 16],
     pub offer: MediaOffer,
     pub canvas: Option<CanvasInfo>,
+    /// The second video stream's answer, when one was offered.
+    pub canvas2: Option<CanvasInfo>,
     pub server_size: (u16, u16),
     /// Messages decrypted while waiting for the answer; dispatch these
     /// before reading further from the stream.
@@ -348,6 +350,7 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
 
     let mut pending = Vec::new();
     let mut canvas = None;
+    let mut canvas2 = None;
     let mut retries = 0;
     let mut deadline = Instant::now() + ANSWER_TIMEOUT;
     loop {
@@ -376,6 +379,7 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
                         "video answers: {}",
                         all.iter().map(|c| format!("{}x{}/{}", c.width, c.height, c.tiles)).collect::<Vec<_>>().join(", ")
                     );
+                    canvas2 = all.get(1).copied().filter(|c| !c.is_degenerate());
                 }
                 canvas = Some(c);
                 break;
@@ -403,6 +407,7 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
         record_key: keys.key,
         offer,
         canvas,
+        canvas2,
         server_size,
         pending,
     })

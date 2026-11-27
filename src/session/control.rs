@@ -142,6 +142,7 @@ impl ControlReader {
                         if self.shared.second().is_none() {
                             self.shared.set_canvas(c.width, c.height);
                         }
+                        self.shared.set_answer(c.width, c.height);
                         self.shared.metrics.set_answer_ltrp(c.ltrp);
                     }
                     // The second display's answer comes after the first's.
@@ -150,6 +151,7 @@ impl ControlReader {
                     {
                         tracing::info!("display 2 encoder canvas {}x{} in {} tiles", c.width, c.height, c.tiles);
                         second.shared.tiles.store(c.tiles, Ordering::Relaxed);
+                        second.shared.set_answer(c.width, c.height);
                     }
                 }
                 Rect::RecordKeys(k) => tracing::debug!("ignoring late record-key rect ({} bytes)", k.len()),
@@ -204,6 +206,10 @@ impl ControlReader {
             l.backing.1,
             l.displays.len()
         );
+        // Where the host puts each display (unverified: points or pixels).
+        for d in &l.displays {
+            tracing::debug!("display {:#x}: at {},{} size {}x{}", d.id, d.x, d.y, d.w, d.h);
+        }
         if let Some(f) = l.session_flags {
             self.shared.set_session_flags(f);
         }
