@@ -1310,6 +1310,9 @@ struct FeedbackSender {
     last_ltr: Option<u16>,
     last_stall_keyframe: Option<Instant>,
     stall_reset_done: bool,
+    /// Since when the pictures are smeared, and when we last asked again.
+    concealing_since: Option<Instant>,
+    last_conceal_retry: Option<Instant>,
     link: LinkStats,
 }
 
@@ -1430,6 +1433,19 @@ impl FeedbackSender {
             tracing::debug!("still waiting for a keyframe after {stalled} ms; asking again");
             self.keyframe(None, KeyframeCause::Stall);
         }
+        // Concealing, pictures keep coming, so the checks on `stalled`
+        // never fire: ask again while the smear lasts.
+        if self.shared.metrics.concealing() {
+            let smeared = self.concealing_since.get_or_insert_with(Instant::now).elapsed();
+            let retry = Duration::from_millis(AWAIT_KEYFRAME_RETRY_MS);
+            if flowing && smeared >= retry && self.last_conceal_retry.is_none_or(|t| t.elapsed() >= retry) {
+                tracing::debug!("smeared for {} ms; asking again for a keyframe", smeared.as_millis());
+                self.last_conceal_retry = Some(Instant::now());
+                self.keyframe(None, KeyframeCause::Stall);
+            }
+        } else if let Some(t) = self.concealing_since.take() {
+            tracing::debug!("smear repaired after {} ms (or less)", t.elapsed().as_millis());
+        }
         if !flowing || stalled < STALL_KEYFRAME_MS || self.shared.tile_ssrcs.lock().is_empty() {
             self.stall_reset_done = false;
             return;
@@ -1464,6 +1480,8 @@ pub(super) fn feedback(
         last_keyframe: HashMap::new(),
         last_ltr: None,
         last_stall_keyframe: None,
+        concealing_since: None,
+        last_conceal_retry: None,
         stall_reset_done: false,
         link: LinkStats::new(),
     };
