@@ -62,6 +62,12 @@ const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 pub struct Config {
     pub host: Ipv4Addr,
     pub port: u16,
+    /// Share the media ports with sessions to other hosts. The host sends
+    /// media to the fixed ports 5900-5902 whatever port we send from (seen
+    /// with macOS 27), so sessions to two hosts must bind the same ports:
+    /// with this set they do (SO_REUSEPORT), and each socket is connected
+    /// to its own host's address, so Linux gives it that host's packets only.
+    pub share_ports: bool,
     pub user: String,
     pub password: String,
     pub session_mode: SessionMode,
@@ -587,15 +593,26 @@ fn join_all(threads: &Mutex<Vec<JoinHandle<()>>>) {
     }
 }
 
-fn bind_udp(port: u16) -> Result<UdpSocket> {
+/// Binds a media port. With `share`, the port is shared (SO_REUSEPORT) and
+/// the socket is connected to that host with port 0: Linux then gives it
+/// the host's packets from any source port and never another host's.
+fn bind_udp(port: u16, share: Option<Ipv4Addr>) -> Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     // No SO_REUSEADDR: UDP has no TIME_WAIT to skip, and on Linux it would
     // let a second socket share the port and silently steal the video. A
-    // leftover bind should fail here instead.
+    // leftover bind should fail here instead. Shared ports are the
+    // exception: each socket is connected to its own host.
     let _ = s.set_recv_buffer_size(8 << 20);
+    if share.is_some() {
+        s.set_reuse_port(true).context("SO_REUSEPORT")?;
+    }
     s.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
         .with_context(|| format!("binding UDP port {port} (is another screen-sharing client running?)"))?;
+    if let Some(host) = share {
+        s.connect(&SocketAddrV4::new(host, 0).into())
+            .with_context(|| format!("connecting UDP port {port} to {host}"))?;
+    }
     if let Ok(n) = s.recv_buffer_size()
         && n < 2 << 20 {
             // Only bursts after a switch to 4K have been seen to need more.
@@ -630,9 +647,13 @@ fn run(
 
     // The media burst starts right after the answer, so the UDP sockets
     // must exist before the handshake.
-    let ctrl_sock = bind_udp(cfg.port)?;
-    let video_sock = bind_udp(cfg.port + 1)?;
-    let video2_sock = if displays > 1 { Some(bind_udp(cfg.port + 2)?) } else { None };
+    let share = cfg.share_ports.then_some(cfg.host);
+    if share.is_some() {
+        tracing::info!("media ports shared with sessions to other hosts");
+    }
+    let ctrl_sock = bind_udp(cfg.port, share)?;
+    let video_sock = bind_udp(cfg.port + 1, share)?;
+    let video2_sock = if displays > 1 { Some(bind_udp(cfg.port + 2, share)?) } else { None };
     shared.udp.lock().extend([ctrl_sock.try_clone()?, video_sock.try_clone()?]);
     if let Some(s) = &video2_sock {
         shared.udp.lock().push(s.try_clone()?);

@@ -144,7 +144,8 @@ sudo sysctl -w net.core.rmem_max=8388608
 ## Limitations
 
 * **Clipboard:** Supports text and images, but not file transfers.
-* **Single Instance / IPv4:** Media ports are fixed, limiting `pippin` to IPv4 and one active session per client machine.
+* **IPv4 only:** Media uses the fixed UDP ports 5900-5902 (the host sends there). For sessions to two hosts at the
+  same time, start both with `--share-ports` (Linux).
 
 ## Development
 

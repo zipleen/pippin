@@ -59,6 +59,10 @@ struct Cli {
     forget_password: bool,
     #[arg(long, default_value_t = 5900)]
     port: u16,
+    /// Share the media ports with another copy connected to another host
+    /// at the same time (both copies need it). Linux only.
+    #[arg(long)]
+    share_ports: bool,
     /// Share the console user's screen, or open a separate login session.
     #[arg(long, value_enum, default_value_t = SessionMode::Share)]
     session: SessionMode,
@@ -355,6 +359,7 @@ fn connect(
     let cfg = session::Config {
         host,
         port: cli.port,
+        share_ports: cli.share_ports,
         user: user.to_owned(),
         password: password.clone(),
         session_mode: cli.session,
