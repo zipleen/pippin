@@ -250,6 +250,8 @@ pub struct Shared {
     own_ssrc: Option<u32>,
     /// With two virtual displays: the second display's video stream.
     second: OnceLock<SecondStream>,
+    /// The first display's feedback channel, for [`Session::request_keyframe`].
+    feedback: OnceLock<Sender<Feedback>>,
 }
 
 /// The second display's video stream: its own receive, decode and feedback
@@ -298,6 +300,7 @@ impl Shared {
             parent,
             own_ssrc,
             second: OnceLock::new(),
+            feedback: OnceLock::new(),
         }
     }
 
@@ -448,6 +451,18 @@ impl Session {
 
     fn control(&self) -> Option<&Arc<Control>> {
         self.shared.control.get()
+    }
+
+    /// Ask the host for a keyframe on every display's video stream. For a
+    /// client that has just built a new, empty picture (a new layout): the
+    /// host sends only the bands that change, so the picture stays black
+    /// until the next keyframe. Does nothing before the media is set up.
+    pub fn request_keyframe(&self) {
+        let first = self.shared.feedback.get();
+        let second = self.shared.second().map(|s| &s.feedback);
+        for fb in first.into_iter().chain(second) {
+            let _ = fb.send(Feedback::Keyframe(None, KeyframeCause::Other));
+        }
     }
 
     pub fn key(&self, down: bool, keysym: u32) {
@@ -767,6 +782,7 @@ fn run(
     }
 
     let (fb_tx, fb_rx): (Sender<Feedback>, Receiver<Feedback>) = crossbeam_channel::unbounded();
+    let _ = shared.feedback.set(fb_tx.clone());
     let (dec_tx, dec_rx) = crossbeam_channel::bounded(256);
     let (clip_tx, clip_rx) = crossbeam_channel::unbounded();
     let decoder_opts = crate::video::decoder::DecoderOptions {
