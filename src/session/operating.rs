@@ -222,6 +222,7 @@ pub(super) fn apply(shared: &Shared, fb: &Sender<Feedback>, new: OperatingPoint)
         shared.touch(&shared.renegotiated);
         c.reoffer();
         let _ = fb.send(Feedback::Keyframe(None, KeyframeCause::Reoffer));
+        shared.second_reoffered();
     }
 }
 
@@ -234,7 +235,7 @@ fn run_command(shared: &Shared, fb: &Sender<Feedback>, cmd: Command) {
         }
         Command::Keyframe => {
             tracing::info!("control: keyframe requested");
-            let _ = fb.send(Feedback::Keyframe(None, KeyframeCause::Other));
+            shared.request_keyframe(KeyframeCause::Other);
         }
         Command::Restart => {
             tracing::info!("control: restarting the session");
