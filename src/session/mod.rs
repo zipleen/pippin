@@ -23,9 +23,9 @@ mod operating;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,10 @@ use parking_lot::Mutex;
 use crate::proto::auth::AuthError;
 use crate::proto::handshake::{self, ConnectParams, SessionMode};
 use crate::proto::messages::{self, DisplayRequest};
-use crate::proto::offers::{MediaOffer, OfferOptions};
+use crate::proto::offers::{CanvasInfo, MediaOffer, OfferOptions, SecondVideo};
 use crate::proto::record::RecordSealer;
 use crate::rtp::stats::ReceiverStats;
-use crate::video::decoder::{DecoderKind, Picture};
+use crate::video::decoder::{DecoderKind, DecoderOptions, Picture};
 
 pub use media::{Feedback, KeyframeCause};
 pub use operating::{AfterLoss, Fps, OperatingPoint, SharedOp};
@@ -79,6 +79,9 @@ pub struct Config {
     /// Told whether the host accepted the password; not called when the
     /// connection fails for another reason.
     pub on_auth: Option<AuthHook>,
+    /// Ask for two virtual displays, each with its own video stream and
+    /// [`Session::display_frames`]. They can't be resized.
+    pub two_displays: bool,
     /// This session replaces one that dropped. Missing video then is more
     /// likely a host still waking up than a firewall, so it's retried
     /// rather than reported as fatal.
@@ -92,6 +95,16 @@ pub struct Config {
     pub control_fifo: Option<PathBuf>,
     /// Plays the Mac's sound; `None` asks the host not to send any.
     pub audio: Option<crate::audio::Player>,
+}
+
+impl Config {
+    fn decoder_options(&self) -> DecoderOptions {
+        DecoderOptions {
+            kind: self.decoder,
+            threads: self.decode_threads,
+            vaapi_device: self.vaapi_device.clone(),
+        }
+    }
 }
 
 pub type AuthHook = Arc<dyn Fn(bool) + Send + Sync>;
@@ -228,6 +241,8 @@ pub struct Shared {
     /// since the video receiver last logged it.
     recovered_damaged: AtomicU32,
     canvas: Mutex<Option<(u32, u32)>>,
+    /// This display's size, from the host's answer.
+    answer: Mutex<Option<(u32, u32)>>,
     /// The control connection while the handshake runs, for shutdown().
     connecting: Mutex<Option<TcpStream>>,
     /// Clones of the media sockets, so shutdown() can wake their readers.
@@ -236,11 +251,113 @@ pub struct Shared {
     metrics: metrics::Metrics,
     /// The feedback thread's channel, for [`Session::request_keyframe`].
     feedback: OnceLock<Sender<Feedback>>,
+    /// Set for the second of two displays: the first one's state, which
+    /// stops both, and our SSRC for the second video stream.
+    first: Option<(Weak<Shared>, u32)>,
+    /// The second display's state, when the session has two.
+    second: OnceLock<Arc<Shared>>,
+}
+
+/// Passes on what the second display reports: new pictures, and a decoder
+/// that can't go on. Canvas and cursor come from the control channel.
+struct SecondSink(Arc<dyn EventSink>);
+
+impl EventSink for SecondSink {
+    fn emit(&self, event: Event) {
+        if matches!(event, Event::Frame | Event::Closed(_)) {
+            self.0.emit(event);
+        }
+    }
+}
+
+/// `stats.jsonl` → `stats-display2.jsonl`: where the second display's
+/// metrics and dump go.
+fn second_path(path: &Path) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push("-display2");
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
 }
 
 impl Shared {
+    fn new(sink: Arc<dyn EventSink>, op: SharedOp, first: Option<(Weak<Shared>, u32)>) -> Self {
+        Self {
+            clock: Clock(Instant::now()),
+            stop: AtomicBool::new(false),
+            control: OnceLock::new(),
+            sink,
+            frames: Arc::new(FrameStore::default()),
+            tiles: AtomicU32::new(crate::proto::offers::TILES_PER_FRAME as u32),
+            last_video_packet: AtomicU64::new(0),
+            last_frame: AtomicU64::new(0),
+            renegotiated: AtomicU64::new(0),
+            tile_ssrcs: Mutex::new(Vec::new()),
+            rx_stats: Mutex::new(HashMap::new()),
+            sender_reports: Mutex::new(HashMap::new()),
+            rtt: Mutex::new(None),
+            recovered_damaged: AtomicU32::new(0),
+            canvas: Mutex::new(None),
+            answer: Mutex::new(None),
+            connecting: Mutex::new(None),
+            udp: Mutex::new(Vec::new()),
+            op,
+            metrics: metrics::Metrics::default(),
+            feedback: OnceLock::new(),
+            first,
+            second: OnceLock::new(),
+        }
+    }
+
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire) || self.first.as_ref().is_some_and(|(s, _)| s.upgrade().is_none_or(|s| s.stopped()))
+    }
+
+    /// The SSRC this display's RTCP is sent as.
+    fn our_video_ssrc(&self) -> Option<u32> {
+        match &self.first {
+            Some((_, ssrc)) => Some(*ssrc),
+            None => self.control.get().map(|c| c.video_ssrc),
+        }
+    }
+
+    fn is_second(&self) -> bool {
+        self.first.is_some()
+    }
+
+    fn request_keyframe(&self, cause: KeyframeCause) {
+        for s in [Some(self), self.second.get().map(|s| &**s)].into_iter().flatten() {
+            if let Some(fb) = s.feedback.get() {
+                let _ = fb.send(Feedback::Keyframe(None, cause));
+            }
+        }
+    }
+
+    /// The media session was offered again, which covers both displays.
+    fn second_reoffered(&self) {
+        if let Some(s) = self.second.get() {
+            s.touch(&s.renegotiated);
+            s.request_keyframe(KeyframeCause::Reoffer);
+        }
+    }
+
+    /// The first display's size in the host's answer. With one display it is
+    /// the canvas; with two the canvas is both, from the display layout.
+    fn set_answer(&self, w: u32, h: u32) {
+        *self.answer.lock() = Some((w, h));
+        if self.second.get().is_none() {
+            self.set_canvas(w, h);
+        }
+    }
+
+    /// The second display's part of an answer, on its own state.
+    fn set_second_answer(&self, c: CanvasInfo) {
+        if c.tiles > 0 {
+            self.tiles.store(c.tiles, Ordering::Relaxed);
+        }
+        *self.answer.lock() = Some((c.width, c.height));
     }
 
     fn since_ms(&self, stamp: &AtomicU64) -> u64 {
@@ -280,28 +397,7 @@ impl Session {
     /// Starts connecting in the background. Progress and failures arrive as
     /// [`Event`]s.
     pub fn start(cfg: Config, display: DisplayRequest, sink: Arc<dyn EventSink>) -> Self {
-        let shared = Arc::new(Shared {
-            clock: Clock(Instant::now()),
-            stop: AtomicBool::new(false),
-            control: OnceLock::new(),
-            sink,
-            frames: Arc::new(FrameStore::default()),
-            tiles: AtomicU32::new(crate::proto::offers::TILES_PER_FRAME as u32),
-            last_video_packet: AtomicU64::new(0),
-            last_frame: AtomicU64::new(0),
-            renegotiated: AtomicU64::new(0),
-            tile_ssrcs: Mutex::new(Vec::new()),
-            rx_stats: Mutex::new(HashMap::new()),
-            sender_reports: Mutex::new(HashMap::new()),
-            rtt: Mutex::new(None),
-            recovered_damaged: AtomicU32::new(0),
-            canvas: Mutex::new(None),
-            connecting: Mutex::new(None),
-            udp: Mutex::new(Vec::new()),
-            op: cfg.op.clone(),
-            metrics: metrics::Metrics::default(),
-            feedback: OnceLock::new(),
-        });
+        let shared = Arc::new(Shared::new(sink, cfg.op.clone(), None));
         let threads = Arc::new(Mutex::new(Vec::new()));
         let session = Session { shared: shared.clone(), threads: threads.clone() };
         let main = thread::Builder::new()
@@ -328,8 +424,25 @@ impl Session {
         session
     }
 
-    pub fn frames(&self) -> &FrameStore {
-        &self.shared.frames
+    /// The pictures of display `index` (0 or 1); `None` while it has no
+    /// video. [`Event::Frame`] is sent for both.
+    pub fn display_frames(&self, index: usize) -> Option<&FrameStore> {
+        self.display(index).map(|s| &*s.frames)
+    }
+
+    /// Size and tile count of display `index` (0 or 1), from the host's last
+    /// answer. With two displays the canvas is both, side by side.
+    pub fn display_canvas(&self, index: usize) -> Option<(u32, u32, u32)> {
+        let s = self.display(index)?;
+        let (w, h) = (*s.answer.lock())?;
+        Some((w, h, s.tiles.load(Ordering::Relaxed)))
+    }
+
+    fn display(&self, index: usize) -> Option<&Arc<Shared>> {
+        match index {
+            0 => Some(&self.shared),
+            _ => self.shared.second.get(),
+        }
     }
 
     pub fn decoder(&self) -> &'static str {
@@ -356,9 +469,7 @@ impl Session {
     /// Asks the host for a keyframe, e.g. after the viewer cleared its
     /// picture. Does nothing before the media is set up.
     pub fn request_keyframe(&self) {
-        if let Some(fb) = self.shared.feedback.get() {
-            let _ = fb.send(Feedback::Keyframe(None, KeyframeCause::Other));
-        }
+        self.shared.request_keyframe(KeyframeCause::Other);
     }
 
     /// Asks the host to resize its virtual display. Returns false, sending
@@ -503,13 +614,17 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     let addr = SocketAddrV4::new(cfg.host, cfg.port);
     let ctrl_dest = SocketAddrV4::new(cfg.host, cfg.port);
     let video_dest = SocketAddrV4::new(cfg.host, cfg.port + 1);
+    let video2_dest = SocketAddrV4::new(cfg.host, cfg.port + 2);
 
     // The media burst starts right after the answer, so the UDP sockets
     // must exist before the handshake.
     let share = cfg.share_ports.then_some(cfg.host);
     let ctrl_sock = bind_udp(cfg.port, share)?;
     let video_sock = bind_udp(cfg.port + 1, share)?;
-    shared.udp.lock().extend([ctrl_sock.try_clone()?, video_sock.try_clone()?]);
+    let video2_sock = cfg.two_displays.then(|| bind_udp(cfg.port + 2, share)).transpose()?;
+    for s in [Some(&ctrl_sock), Some(&video_sock), video2_sock.as_ref()].into_iter().flatten() {
+        shared.udp.lock().push(s.try_clone()?);
+    }
     if shared.stopped() {
         // shutdown() may have closed the list before we filled it.
         return Ok(());
@@ -528,10 +643,14 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     let punching = Arc::new(AtomicBool::new(true));
     let punch = {
         let (c, v, flag) = (ctrl_sock.try_clone()?, video_sock.try_clone()?, punching.clone());
+        let v2 = video2_sock.as_ref().map(UdpSocket::try_clone).transpose()?;
         thread::spawn(move || {
             while flag.load(Ordering::Relaxed) {
                 let _ = c.send_to(&[0], ctrl_dest);
                 let _ = v.send_to(&[0], video_dest);
+                if let Some(v2) = &v2 {
+                    let _ = v2.send_to(&[0], video2_dest);
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         })
@@ -542,6 +661,7 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
         password: cfg.password.clone(),
         session_mode: cfg.session_mode,
         display,
+        two_displays: cfg.two_displays,
         audio: cfg.audio.is_some(),
         offer: shared.op().offer_options(),
         on_open: Some(Box::new({
@@ -581,11 +701,19 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     }
     tracing::debug!("server framebuffer {}x{}", neg.server_size.0, neg.server_size.1);
 
+    if let Some(v2) = &neg.offer.video2 {
+        let sink = Arc::new(SecondSink(shared.sink.clone()));
+        let second = Shared::new(sink, shared.op.clone(), Some((Arc::downgrade(&shared), v2.ssrc)));
+        if let Some(c) = neg.canvas2 {
+            second.set_second_answer(c);
+        }
+        let _ = shared.second.set(Arc::new(second));
+    }
     if let Some(c) = neg.canvas {
         if c.tiles > 0 {
             shared.tiles.store(c.tiles, Ordering::Relaxed);
         }
-        shared.set_canvas(c.width, c.height);
+        shared.set_answer(c.width, c.height);
         shared.metrics.set_answer_ltrp(c.ltrp);
     }
     // We write to the host every tick (cursor poll), so a host that went to
@@ -613,6 +741,9 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     let (dec_tx, dec_rx) = crossbeam_channel::bounded(256);
     let (clip_tx, clip_rx) = crossbeam_channel::unbounded();
 
+    if let (Some(second), Some(sock), Some(v2)) = (shared.second.get(), video2_sock, neg.offer.video2.clone()) {
+        start_second(second, &control, sock, video2_dest, v2, &cfg, threads)?;
+    }
     {
         let (shared, fb, sock) = (shared.clone(), fb_tx.clone(), video_sock.try_clone()?);
         let (key, dec_tx) = (neg.offer.video_key_s, dec_tx.clone());
@@ -620,12 +751,7 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     }
     {
         let (shared, fb) = (shared.clone(), fb_tx.clone());
-        let opts = crate::video::decoder::DecoderOptions {
-            kind: cfg.decoder,
-            threads: cfg.decode_threads,
-            vaapi_device: cfg.vaapi_device.clone(),
-        };
-        let sync = cfg.sync_tiles;
+        let (opts, sync) = (cfg.decoder_options(), cfg.sync_tiles);
         spawn(threads, "decoder", move || media::decoder(shared, dec_rx, fb, opts, sync));
     }
     {
@@ -637,8 +763,12 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
     {
         let shared = shared.clone();
         let sockets = media::FeedbackSockets { ctrl: ctrl_sock, video: video_sock, ctrl_dest, video_dest };
-        let offer = neg.offer.clone();
-        spawn(threads, "feedback", move || media::feedback(shared, sockets, offer, fb_rx, dec_tx));
+        let keys = media::FeedbackKeys {
+            video_key_v: neg.offer.video_key_v,
+            video_ssrc: neg.offer.video_ssrc,
+            audio: Some((neg.offer.audio_key_v, neg.offer.audio_ssrc)),
+        };
+        spawn(threads, "feedback", move || media::feedback(shared, sockets, keys, fb_rx, dec_tx));
     }
     {
         let (shared, control) = (shared.clone(), control.clone());
@@ -667,6 +797,42 @@ fn run(cfg: Config, display: DisplayRequest, shared: Arc<Shared>, threads: &Mute
         rx.dispatch(&msg);
     }
     rx.run(&mut reader, neg.opener)
+}
+
+/// Starts the second display's receive, decode and feedback threads. Its
+/// RTCP goes out on its own port. Their log lines are marked `display2`.
+fn start_second(
+    second: &Arc<Shared>,
+    control: &Arc<Control>,
+    sock: UdpSocket,
+    dest: SocketAddrV4,
+    v2: SecondVideo,
+    cfg: &Config,
+    threads: &Mutex<Vec<JoinHandle<()>>>,
+) -> Result<()> {
+    let _ = second.control.set(control.clone());
+    let (fb_tx, fb_rx) = crossbeam_channel::unbounded();
+    let _ = second.feedback.set(fb_tx.clone());
+    let (dec_tx, dec_rx) = crossbeam_channel::bounded(256);
+    let span = tracing::info_span!("display2");
+    {
+        let (shared, fb, sock, dec_tx, span) =
+            (second.clone(), fb_tx.clone(), sock.try_clone()?, dec_tx.clone(), span.clone());
+        spawn(threads, "video-rx2", move || span.in_scope(|| media::video_rx(shared, sock, v2.key_s, dec_tx, fb)));
+    }
+    {
+        let (shared, opts, sync, span) = (second.clone(), cfg.decoder_options(), cfg.sync_tiles, span.clone());
+        spawn(threads, "decoder2", move || span.in_scope(|| media::decoder(shared, dec_rx, fb_tx, opts, sync)));
+    }
+    if let Some(path) = &cfg.stats_json {
+        let (shared, path, span) = (second.clone(), second_path(path), span.clone());
+        spawn(threads, "stats-json2", move || span.in_scope(|| metrics::writer(shared, path)));
+    }
+    let shared = second.clone();
+    let sockets = media::FeedbackSockets { ctrl: sock.try_clone()?, video: sock, ctrl_dest: dest, video_dest: dest };
+    let keys = media::FeedbackKeys { video_key_v: v2.key_v, video_ssrc: v2.ssrc, audio: None };
+    spawn(threads, "feedback2", move || span.in_scope(|| media::feedback(shared, sockets, keys, fb_rx, dec_tx)));
+    Ok(())
 }
 
 /// Ends the session with an explanation if no video packet arrives soon

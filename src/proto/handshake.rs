@@ -37,6 +37,9 @@ pub struct ConnectParams {
     pub password: String,
     pub session_mode: SessionMode,
     pub display: DisplayRequest,
+    /// Ask for two virtual displays of `display` each, with one video stream
+    /// per display.
+    pub two_displays: bool,
     pub audio: bool,
     pub offer: OfferOptions,
     /// Shown each control connection as soon as it's open, so the caller
@@ -59,6 +62,8 @@ pub struct Negotiated {
     pub record_key: [u8; 16],
     pub offer: MediaOffer,
     pub canvas: Option<CanvasInfo>,
+    /// The second video stream's answer, when one was offered.
+    pub canvas2: Option<CanvasInfo>,
     pub server_size: (u16, u16),
     /// Messages decrypted while waiting for the answer; dispatch these
     /// before reading further from the stream.
@@ -300,7 +305,13 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
 
     s.write_all(&messages::viewer_info())?;
     std::thread::sleep(Duration::from_millis(100));
-    s.write_all(&messages::set_display_configuration(&p.display))?;
+    // Two displays only work when asked for here, before SetEncodings: the
+    // host then makes both before it offers the video.
+    s.write_all(&if p.two_displays {
+        messages::set_two_displays(&p.display)
+    } else {
+        messages::set_display_configuration(&p.display)
+    })?;
     s.write_all(&messages::set_encodings())?;
 
     let keys = read_record_keys(&mut s, &auth_key).map_err(|e| {
@@ -320,7 +331,10 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
     std::thread::sleep(Duration::from_millis(200));
     tracing::debug!("record layer active");
 
-    let offer = MediaOffer::generate(p.audio, p.session_mode == SessionMode::Alt, p.offer);
+    let mut offer = MediaOffer::generate(p.audio, p.session_mode == SessionMode::Alt, p.offer);
+    if p.two_displays {
+        offer = offer.with_second_video();
+    }
     let offer_msg = offer.message();
     for m in [messages::set_encodings(), offer_msg.clone(), messages::fbu_request(false, 0, 0, 0xffff, 0xffff)] {
         s.write_all(&sealer.seal(&m))?;
@@ -328,6 +342,7 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
 
     let mut pending = Vec::new();
     let mut canvas = None;
+    let mut canvas2 = None;
     let mut retries = 0;
     let mut deadline = Instant::now() + ANSWER_TIMEOUT;
     loop {
@@ -350,6 +365,13 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
         match (msg.first(), parse_answer(&msg)) {
             (Some(0x00), Some(c)) if !c.is_degenerate() => {
                 tracing::info!("encoder canvas {}x{} in {} tiles", c.width, c.height, c.tiles);
+                if offer.video2.is_some() {
+                    canvas2 = super::offers::second_answer(&msg);
+                    match canvas2 {
+                        Some(c) => tracing::info!("display 2 encoder canvas {}x{} in {} tiles", c.width, c.height, c.tiles),
+                        None => tracing::warn!("the host answered with one display"),
+                    }
+                }
                 canvas = Some(c);
                 break;
             }
@@ -376,6 +398,7 @@ pub fn connect(p: &ConnectParams) -> Result<Negotiated> {
         record_key: keys.key,
         offer,
         canvas,
+        canvas2,
         server_size,
         pending,
     })

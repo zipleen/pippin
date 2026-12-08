@@ -36,6 +36,7 @@ pub(super) struct Actions {
 }
 
 /// What the toolbar shows; owned by the app.
+#[derive(Default)]
 pub(super) struct View<'a> {
     pub status: &'a str,
     pub connected: bool,

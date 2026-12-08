@@ -17,7 +17,7 @@ Normally reserved for Mac-to-Mac connections, Apple's high-performance mode deli
 
 * **Host (Mac):** Apple Silicon running macOS Sonoma (14.0) or later.
 * **Client (Linux):** X11 or Wayland with a `wgpu`-supported GPU (Vulkan or OpenGL).
-* **Network:** IPv4 with UDP ports `5900` and `5901` open.
+* **Network:** IPv4 with UDP ports `5900` and `5901` open (and `5902` for two displays).
 * **Audio (Optional):** Install `libfdk-aac` (`pacman -S libfdk-aac`, `apt install libfdk-aac2`, or `dnf install fdk-aac`). Without it, `pippin` runs silently.
 
 ## Quick Start
@@ -99,6 +99,7 @@ When prompted interactively, `pippin` offers to save your password to the deskto
 |---|---|
 | `--dialog` | Always show the GUI connect dialog, even when run from a terminal or with a saved password. |
 | `--session share\|alt` | Share the active user's screen (default), or log into a separate background session. |
+| `--displays 2` | Open a second window for a second Mac display. Both displays are 3840×2160 and don't resize with their windows; change them in the Mac's **Displays** settings. |
 | `--scale N` | Set display scale. Defaults to `2` on HiDPI screens, `1` otherwise. |
 | `--no-auto-resize` | Keep the Mac's display resolution fixed instead of resizing with the window. |
 | `--render-scale 0.5` | Stream at half resolution. Softens text slightly in exchange for a 75% bandwidth reduction; on a 1× display the Mac's desktop also appears twice as large. |
@@ -119,6 +120,8 @@ A small handle rests at the top of the viewer. Point at it to expand the toolbar
 * **ⓘ** shows the connection status, the active decoder and the shortcuts. It turns amber while connecting.
 
 Drag the toolbar, by its grip or anywhere on it, to move it out of the way; it keeps its place across resizes and fullscreen. **Ctrl+Alt+M** hides or shows it. These shortcuts use the physical Ctrl and Alt keys even with `--swap-ctrl-cmd`; every other key, including Esc, goes to the Mac.
+
+With `--displays 2` the toolbar is in the first window, and **½** reconnects the session. **Ctrl+Alt+Enter** works in both windows.
 
 The toolbar never takes the keyboard, and it only takes the mouse while the pointer is over it. Resolution persists across reconnects during this run, and changing it also resizes the remote display with `--no-auto-resize`.
 
@@ -160,6 +163,7 @@ cargo test
 * **Wire Format Tests:** `src/interop_tests.rs` verifies the protocol byte-for-byte against reference test vectors.
 * **Decoder Tests:** Marked `--ignored` by default as they require sample HEVC streams in `PIPPIN_TEST_HEVC_DIR`. You can generate these using FFmpeg (`testsrc2` + `libx265`); see `src/video/decoder.rs` for expected filenames.
 * **Stream Dumps:** Set `PIPPIN_DUMP_HEVC=/tmp/mac.hevc` to record the decoder's input. `/tmp/mac.idx` then has one line per access unit: tile, offset, length and time in µs.
+* **Two Displays:** The second display writes its own telemetry and stream dump, with `-display2` in the file name.
 * **Network Telemetry:** Pass `--stats-json FILE` to log per-second metrics (schema in `src/session/metrics.rs`).
 * **Live Control:** Set `PIPPIN_CONTROL_FIFO=/tmp/pippin.ctl` to adjust parameters on the fly (e.g., `echo 'render_scale 0.5' > /tmp/pippin.ctl`). Supported commands (`render_scale`, `after_loss`, `hold`, `recovery`, `ltr`, `fps`, `keyframe`, `restart`) are documented in `src/session/operating.rs`.
 * **AUR Packaging:** AUR package definitions live in `packaging/aur/`. After tagging a release, bump `pkgver` in `packaging/aur/pippin/PKGBUILD`, then run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO` before pushing to the AUR.

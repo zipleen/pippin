@@ -66,6 +66,11 @@ struct Cli {
     /// Share the console user's screen, or open a separate login session.
     #[arg(long, value_enum, default_value_t = SessionMode::Share)]
     session: SessionMode,
+    /// Virtual displays: 2 opens a second window for a second Mac display.
+    /// Both are 3840x2160 and don't follow their windows; change them in the
+    /// Mac's Displays settings.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    displays: u8,
     /// Initial window size in logical pixels, e.g. 1600x900.
     #[arg(long, value_parser = parse_size, default_value = "1600x900")]
     size: (u32, u32),
@@ -369,6 +374,7 @@ fn connect(
         sync_tiles: cli.sync_tiles,
         warmup: !cli.no_warmup,
         on_auth: Some(on_auth),
+        two_displays: cli.displays == 2,
         resumed: false,
         op: Arc::new(parking_lot::Mutex::new(session::OperatingPoint {
             render_scale: cli.render_scale,

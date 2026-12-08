@@ -12,7 +12,7 @@ use crossbeam_channel::Sender;
 use super::{Control, CursorShape, Event, Feedback, KeyframeCause, Shared};
 use crate::proto::clipboard::{self, Reassembler};
 use crate::proto::messages::{self, CursorRect, DisplayLayout, Rect};
-use crate::proto::offers::parse_answer;
+use crate::proto::offers::{parse_answer, second_answer};
 use crate::proto::record::{Opened, RecordOpener};
 
 const MAX_CACHED_CURSORS: usize = 64;
@@ -137,8 +137,13 @@ impl ControlReader {
                         if c.tiles > 0 {
                             self.shared.tiles.store(c.tiles, Ordering::Relaxed);
                         }
-                        self.shared.set_canvas(c.width, c.height);
+                        self.shared.set_answer(c.width, c.height);
                         self.shared.metrics.set_answer_ltrp(c.ltrp);
+                    }
+                    if let Some(second) = self.shared.second.get()
+                        && let Some(c) = second_answer(data)
+                    {
+                        second.set_second_answer(c);
                     }
                 }
                 Rect::RecordKeys(k) => tracing::debug!("ignoring late record-key rect ({} bytes)", k.len()),
@@ -209,6 +214,7 @@ impl ControlReader {
             self.shared.touch(&self.shared.renegotiated);
             self.control.reoffer();
             let _ = self.feedback.send(Feedback::Keyframe(None, KeyframeCause::Reoffer));
+            self.shared.second_reoffered();
         }
         self.shared.set_canvas(l.backing.0 as u32, l.backing.1 as u32);
     }
