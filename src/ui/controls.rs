@@ -45,6 +45,7 @@ pub(super) struct Actions {
 }
 
 /// What the toolbar shows; owned by the app.
+#[derive(Default)]
 pub(super) struct View<'a> {
     pub progress: Option<ConnectionStep>,
     pub status: &'a str,

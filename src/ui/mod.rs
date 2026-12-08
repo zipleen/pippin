@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
-use winit::window::{Fullscreen, CursorIcon, CustomCursor, Window, WindowAttributes, WindowId};
+use winit::window::{Cursor, Fullscreen, CursorIcon, CustomCursor, Window, WindowAttributes, WindowId};
 
 use crate::proto::messages::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SCROLL_DOWN, BTN_SCROLL_UP, DisplayRequest};
 use crate::session::{Config, ConnectionStep, CursorShape, Event, EventSink, Session};
@@ -73,6 +73,14 @@ impl EventSink for ProxySink {
     }
 }
 
+/// The second display's window. The toolbar is in the first one only.
+struct Second {
+    window: Arc<Window>,
+    renderer: Renderer,
+    /// When to redraw for a message shown over it.
+    ui_due: Option<Instant>,
+}
+
 struct App {
     cfg: Config,
     opts: Options,
@@ -80,6 +88,8 @@ struct App {
     instance: wgpu::Instance,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    /// With two displays.
+    second: Option<Second>,
     session: Option<Session>,
     /// Bumped for every session started.
     generation: u64,
@@ -96,6 +106,8 @@ struct App {
     resize_due: Option<Instant>,
 
     cursor_pos: Option<PhysicalPosition<f64>>,
+    /// `cursor_pos` is in the second display's window.
+    cursor_in_second: bool,
     buttons: u8,
     scroll_accum: f64,
     modifiers: ModifiersState,
@@ -109,12 +121,43 @@ struct App {
     progress: Option<ConnectionStep>,
     ui_due: Option<Instant>,
     capture: Capture,
+    /// Input was last captured in the second display's window.
+    capture_in_second: bool,
 }
 
 impl App {
-    fn toggle_fullscreen(&mut self) {
-        self.release_all();
+    fn windows(&self) -> impl Iterator<Item = &Arc<Window>> {
+        self.window.iter().chain(self.second.as_ref().map(|s| &s.window))
+    }
+
+    /// Shows `cursor` over the remote desktop, or hides the pointer.
+    fn show_cursor(&self, cursor: Option<Cursor>) {
+        for w in self.windows() {
+            w.set_cursor_visible(cursor.is_some());
+            if let Some(c) = &cursor {
+                w.set_cursor(c.clone());
+            }
+        }
+    }
+
+    fn set_title(&self, suffix: &str) {
         if let Some(w) = &self.window {
+            w.set_title(&format!("{}{suffix}", self.opts.title));
+        }
+        if let Some(s) = &self.second {
+            s.window.set_title(&format!("{} (display 2){suffix}", self.opts.title));
+        }
+    }
+
+    fn set_dimmed(&mut self, dimmed: bool) {
+        for r in self.renderer.iter_mut().chain(self.second.as_mut().map(|s| &mut s.renderer)) {
+            r.set_dimmed(dimmed);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, second: bool) {
+        self.release_all();
+        if let Some(w) = self.window_of(second) {
             w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
             w.request_redraw();
         }
@@ -124,46 +167,53 @@ impl App {
         self.status == "Connected"
     }
 
-    /// Shows a message over the Mac's screen for a moment.
-    fn toast(&mut self, msg: &str) {
-        if let Some(r) = &mut self.renderer {
+    fn window_of(&self, second: bool) -> Option<&Arc<Window>> {
+        if second { self.second.as_ref().map(|s| &s.window) } else { self.window.as_ref() }
+    }
+
+    /// Shows a message over the Mac's screen for a moment, in the window the
+    /// user is in.
+    fn toast(&mut self, second: bool, msg: &str) {
+        let renderer = if second { self.second.as_mut().map(|s| &mut s.renderer) } else { self.renderer.as_mut() };
+        if let Some(r) = renderer {
             r.controls.toast(msg);
         }
-        if let Some(w) = &self.window {
+        if let Some(w) = self.window_of(second) {
             w.request_redraw();
         }
     }
 
-    fn toggle_capture(&mut self) {
+    fn toggle_capture(&mut self, second: bool) {
         if !self.capture.active() {
-            return self.start_capture();
+            return self.start_capture(second);
         }
-        if let Some(w) = &self.window {
-            self.capture.released(w);
+        if let Some(w) = self.window_of(self.capture_in_second).cloned() {
+            self.capture.released(&w);
         }
-        self.toast("Input released");
+        self.toast(second, "Input released");
     }
 
-    fn start_capture(&mut self) {
+    fn start_capture(&mut self, second: bool) {
         // Without a Mac to send it to, capturing would only get in the way.
         if !self.connected() {
-            return self.toast("Input can be captured once connected");
+            return self.toast(second, "Input can be captured once connected");
         }
-        let Some(w) = &self.window else { return };
-        let msg = match self.capture.start(w) {
+        let Some(w) = self.window_of(second).cloned() else { return };
+        self.capture_in_second = second;
+        let msg = match self.capture.start(&w) {
             Some(Captured { keyboard: true, mouse: true }) => "Input captured. Press Ctrl+Alt+G to release.",
             Some(Captured { keyboard: true, .. }) => "Keyboard captured. Press Ctrl+Alt+G to release.",
             Some(_) if self.capture.pending() => "Waiting for your desktop's permission. Press Ctrl+Alt+G to cancel.",
             Some(_) => "Mouse captured; your desktop keeps its shortcuts. Press Ctrl+Alt+G to release.",
             None => "Your desktop doesn't allow capturing input",
         };
-        self.toast(msg);
+        self.toast(second, msg);
     }
 
     /// Gives input back without the user asking, e.g. when the session ends.
     fn end_capture(&mut self) {
-        if let Some(w) = &self.window {
-            self.capture.stop(w);
+        if let Some(w) = self.window_of(self.capture_in_second).cloned() {
+            self.capture.stop(&w);
         }
     }
 
@@ -179,55 +229,65 @@ impl App {
             }
         } else if let Some(c) = self.remote_cursor.clone() {
             self.set_cursor(el, c);
-        } else if let Some(w) = &self.window {
+        } else {
             // No remote shape yet (still connecting): don't keep the
             // toolbar's grab hand over the Mac.
-            w.set_cursor_visible(true);
-            w.set_cursor(CursorIcon::Default);
+            self.show_cursor(Some(CursorIcon::Default.into()));
         }
     }
 
     fn apply_controls(&mut self, actions: controls::Actions) {
         if actions.fullscreen {
-            self.toggle_fullscreen();
+            self.toggle_fullscreen(false);
         }
         if actions.capture {
-            self.toggle_capture();
+            self.toggle_capture(false);
         }
         if let Some(scale) = actions.render_scale {
             self.cfg.op.lock().render_scale = scale;
-            self.send_resize();
+            self.render_scale_changed();
         }
         if actions.restart {
-            self.end_capture();
-            self.release_all();
-            if let Some(s) = self.session.take() {
-                s.shutdown();
-            }
-            self.retry_due = None;
-            self.cursors.clear();
-            self.remote_cursor = None;
-            self.scroll_accum = 0.0;
-            self.status = "Connecting…".into();
-            if let Some(w) = &self.window {
-                w.set_title(&format!("{} — connecting…", self.opts.title));
-                w.request_redraw();
-            }
-            if let Some(r) = &mut self.renderer {
-                r.set_dimmed(true);
-            }
-            // Explicit restart works even with --no-reconnect, and a failed
-            // restart is handled like a dropped session.
-            self.reconnector.restarting();
-            self.start_session();
+            self.restart();
         }
+    }
+
+    fn render_scale_changed(&mut self) {
+        // The host only takes the size of two displays when it connects.
+        if self.cfg.two_displays {
+            self.restart();
+        } else {
+            self.send_resize();
+        }
+    }
+
+    fn restart(&mut self) {
+        self.end_capture();
+        self.release_all();
+        if let Some(s) = self.session.take() {
+            s.shutdown();
+        }
+        self.retry_due = None;
+        self.cursors.clear();
+        self.remote_cursor = None;
+        self.scroll_accum = 0.0;
+        self.status = "Connecting…".into();
+        self.set_title(" — connecting…");
+        self.set_dimmed(true);
+        self.windows().for_each(|w| w.request_redraw());
+        // Explicit restart works even with --no-reconnect, and a failed
+        // restart is handled like a dropped session.
+        self.reconnector.restarting();
+        self.start_session();
     }
 
     fn backing_scale(&self, scale_factor: f64) -> f64 {
-        self.opts.scale.unwrap_or(if scale_factor >= 1.5 { 2.0 } else { 1.0 })
+        self.opts.scale.unwrap_or(if self.cfg.two_displays || scale_factor >= 1.5 { 2.0 } else { 1.0 })
     }
 
     fn display_request(&self, size: PhysicalSize<u32>, scale_factor: f64) -> DisplayRequest {
+        // Two displays can't follow their windows, so they get the full size.
+        let size = if self.cfg.two_displays { DisplayRequest::MAX_BACKING.into() } else { size };
         let scale = self.backing_scale(scale_factor);
         // Fewer backing pixels, and we scale up the Mac's smaller picture. At
         // 2× the Mac keeps its layout and renders at 1×. macOS doesn't render
@@ -238,6 +298,9 @@ impl App {
     }
 
     fn send_resize(&mut self) {
+        if self.cfg.two_displays {
+            return;
+        }
         let (Some(w), Some(s)) = (&self.window, &self.session) else { return };
         let req = self.display_request(w.inner_size(), w.scale_factor());
         if self.last_request != Some(req) {
@@ -249,14 +312,19 @@ impl App {
         }
     }
 
-    /// Window position → canvas pixel, clamped to the canvas.
+    /// Window position → canvas pixel, clamped to the window's display. The
+    /// second display is to the right of the first.
     fn canvas_point(&self, pos: PhysicalPosition<f64>) -> Option<(u16, u16)> {
-        let r = self.renderer.as_ref()?;
+        let (r, left) = if self.cursor_in_second {
+            (&self.second.as_ref()?.renderer, self.session.as_ref()?.display_canvas(0)?.0)
+        } else {
+            (self.renderer.as_ref()?, 0)
+        };
         let vp = r.viewport()?;
         let (iw, ih) = r.image_size()?;
         let x = ((pos.x as f32 - vp.x) / vp.w * iw as f32).clamp(0.0, iw.saturating_sub(1) as f32);
         let y = ((pos.y as f32 - vp.y) / vp.h * ih as f32).clamp(0.0, ih.saturating_sub(1) as f32);
-        Some((x as u16, y as u16))
+        Some((left as u16 + x as u16, y as u16))
     }
 
     fn send_pointer(&self, buttons: u8) {
@@ -318,23 +386,16 @@ impl App {
     }
 
     fn set_cursor(&mut self, el: &ActiveEventLoop, c: CursorShape) {
-        let Some(w) = &self.window else { return };
         if !c.fresh
             && let Some(cur) = self.cursors.get(&c.cache_id) {
-                w.set_cursor_visible(true);
-                w.set_cursor(cur.clone());
-                return;
+                return self.show_cursor(Some(cur.clone().into()));
             }
         let Some(rgba) = c.rgba else {
-            w.set_cursor_visible(true);
-            w.set_cursor(CursorIcon::Default);
-            return;
+            return self.show_cursor(Some(CursorIcon::Default.into()));
         };
         if c.width == 0 || c.height == 0 {
-            w.set_cursor_visible(false);
-            return;
+            return self.show_cursor(None);
         }
-        w.set_cursor_visible(true);
         let hot = (c.hotspot.0.min(c.width - 1), c.hotspot.1.min(c.height - 1));
         match CustomCursor::from_rgba(rgba.to_vec(), c.width, c.height, hot.0, hot.1) {
             Ok(src) => {
@@ -343,7 +404,7 @@ impl App {
                     self.cursors.clear();
                 }
                 self.cursors.insert(c.cache_id, cur.clone());
-                w.set_cursor(cur);
+                self.show_cursor(Some(cur.into()));
             }
             Err(e) => tracing::debug!("cursor image rejected: {e}"),
         }
@@ -397,16 +458,45 @@ impl App {
         self.scroll_accum = 0.0;
         self.cursors.clear();
         self.remote_cursor = None;
-        if let Some(w) = &self.window {
-            w.set_cursor_visible(true);
-            w.set_cursor(CursorIcon::Default);
-            w.set_title(&format!("{} — reconnecting…", self.opts.title));
-            w.request_redraw();
-        }
-        if let Some(r) = &mut self.renderer {
-            r.set_dimmed(true);
-        }
+        self.show_cursor(Some(CursorIcon::Default.into()));
+        self.set_title(" — reconnecting…");
+        self.set_dimmed(true);
+        self.windows().for_each(|w| w.request_redraw());
         self.sync_cursor(el);
+    }
+
+    fn open_window(&self, el: &ActiveEventLoop) -> Result<Arc<Window>> {
+        let attrs = app_window_attributes().with_inner_size(LogicalSize::new(self.opts.size.0, self.opts.size.1));
+        Ok(Arc::new(el.create_window(attrs).context("creating window")?))
+    }
+
+    fn open_second(&self, el: &ActiveEventLoop) -> Result<Second> {
+        let window = self.open_window(el)?;
+        let mut renderer = Renderer::new(&self.instance, window.clone())?;
+        renderer.controls.visible = false;
+        Ok(Second { window, renderer, ui_due: None })
+    }
+
+    /// Events that belong to the second display's window alone. Returns
+    /// false for the ones both windows handle alike.
+    fn second_event(&mut self, event: &WindowEvent) -> bool {
+        let Some(second) = &mut self.second else { return false };
+        match event {
+            WindowEvent::Resized(size) => {
+                second.renderer.resize(size.width, size.height);
+                second.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(s) = &self.session {
+                    upload_frames(&mut second.renderer, s, 1, true);
+                }
+                second.renderer.render(&second.window, controls::View::default());
+                second.ui_due = second.renderer.controls.repaint_at;
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {}
+            _ => return false,
+        }
+        true
     }
 
     fn fail(&mut self, el: &ActiveEventLoop, msg: String) {
@@ -419,6 +509,27 @@ impl App {
 /// local keys the same one.
 fn held(pressed: &HashMap<KeyCode, u32>, keysym: u32) -> bool {
     pressed.values().any(|ks| *ks == keysym)
+}
+
+/// Draws display `index`'s new pictures into its window's canvas.
+fn upload_frames(r: &mut Renderer, s: &Session, index: usize, two_displays: bool) {
+    // With two displays the canvas event covers both; each window needs the
+    // size of its own.
+    if two_displays
+        && let Some((w, h, _)) = s.display_canvas(index)
+        && r.set_canvas(w, h)
+    {
+        s.request_keyframe();
+    }
+    let started = Instant::now();
+    let frames = s.display_frames(index).map(|f| f.take()).unwrap_or_default();
+    let n = frames.len();
+    for (tile, pic) in frames {
+        r.upload(tile, &pic);
+    }
+    if n > 0 {
+        tracing::trace!("uploaded {n} tiles in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
 }
 
 /// Window attributes carrying the app id (Wayland) and WM_CLASS (X11), so
@@ -435,14 +546,12 @@ impl ApplicationHandler<Tagged> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = app_window_attributes()
-            .with_title(format!("{} — connecting…", self.opts.title))
-            .with_inner_size(LogicalSize::new(self.opts.size.0, self.opts.size.1));
-        let window = match el.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(e) => return self.fail(el, format!("creating window: {e}")),
+        let window = match self.open_window(el) {
+            Ok(w) => w,
+            Err(e) => return self.fail(el, format!("{e:#}")),
         };
         self.window = Some(window.clone());
+        self.set_title(" — connecting…");
         self.start_session();
         match Renderer::new(&self.instance, window) {
             Ok(mut r) => {
@@ -450,7 +559,14 @@ impl ApplicationHandler<Tagged> for App {
                 r.begin_startup(self.cfg.startup);
                 self.renderer = Some(r);
             }
-            Err(e) => self.fail(el, format!("{e:#}")),
+            Err(e) => return self.fail(el, format!("{e:#}")),
+        }
+        if self.cfg.two_displays {
+            match self.open_second(el) {
+                Ok(s) => self.second = Some(s),
+                Err(e) => return self.fail(el, format!("{e:#}")),
+            }
+            self.set_title(" — connecting…");
         }
     }
 
@@ -473,12 +589,8 @@ impl ApplicationHandler<Tagged> for App {
                 }
                 self.reconnector.connected();
                 self.status = "Connected".into();
-                if let Some(r) = &mut self.renderer {
-                    r.set_dimmed(false);
-                }
-                if let Some(w) = &self.window {
-                    w.set_title(&self.opts.title);
-                }
+                self.set_dimmed(false);
+                self.set_title("");
                 // The window may have been resized, or the resolution
                 // changed, while connecting.
                 if self.opts.auto_resize || std::mem::take(&mut self.resize_pending) {
@@ -487,15 +599,14 @@ impl ApplicationHandler<Tagged> for App {
             }
             Event::Frame => {
                 self.reconnector.video();
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
+                self.windows().for_each(|w| w.request_redraw());
             }
             Event::Canvas { width, height } => {
                 tracing::info!("canvas {width}x{height}");
                 // The host only sends the tiles that change, so without a
                 // keyframe the others would stay black.
-                if let (Some(r), Some(s)) = (&mut self.renderer, &self.session)
+                if !self.cfg.two_displays
+                    && let (Some(r), Some(s)) = (&mut self.renderer, &self.session)
                     && r.set_canvas(width, height)
                 {
                     s.request_keyframe();
@@ -514,15 +625,20 @@ impl ApplicationHandler<Tagged> for App {
             Event::Lost(reason) => self.session_ended(el, reason, true),
             // A new render scale: same path as a resize (the host's layout
             // answer makes the session re-offer).
-            Event::Reconfigure => self.send_resize(),
+            Event::Reconfigure => self.render_scale_changed(),
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let second = self.second.as_ref().is_some_and(|s| s.window.id() == id);
+        if second && self.second_event(&event) {
+            return;
+        }
         // Keep the position current even while the toolbar consumes movement,
         // so a click right after leaving it lands under the visible pointer.
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.cursor_pos = Some(*position);
+            self.cursor_in_second = second;
         }
         if let WindowEvent::KeyboardInput { event: ref key, is_synthetic: false, .. } = event
             && let PhysicalKey::Code(code) = key.physical_key
@@ -532,8 +648,8 @@ impl ApplicationHandler<Tagged> for App {
             if !key.repeat {
                 self.release_all();
                 match shortcut {
-                    controls::Shortcut::Fullscreen => self.toggle_fullscreen(),
-                    controls::Shortcut::Capture => self.toggle_capture(),
+                    controls::Shortcut::Fullscreen => self.toggle_fullscreen(second),
+                    controls::Shortcut::Capture => self.toggle_capture(second),
                     controls::Shortcut::Toolbar => {
                         if let Some(r) = &mut self.renderer {
                             r.controls.visible = !r.controls.visible;
@@ -546,7 +662,7 @@ impl ApplicationHandler<Tagged> for App {
             return;
         }
         let consumed = match (&mut self.renderer, &self.window) {
-            (Some(r), Some(w)) => r.controls.event(w, &event, self.buttons != 0),
+            (Some(r), Some(w)) if !second => r.controls.event(w, &event, self.buttons != 0),
             _ => false,
         };
         self.sync_cursor(el);
@@ -573,15 +689,7 @@ impl ApplicationHandler<Tagged> for App {
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(r), Some(s)) = (&mut self.renderer, &self.session) {
-                    let started = Instant::now();
-                    let frames = s.frames().take();
-                    let n = frames.len();
-                    for (tile, pic) in frames {
-                        r.upload(tile, &pic);
-                    }
-                    if n > 0 {
-                        tracing::trace!("uploaded {n} tiles in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
-                    }
+                    upload_frames(r, s, 0, self.cfg.two_displays);
                 }
                 let decoder = self.session.as_ref().map_or("", Session::decoder);
                 let retina = self.window.as_ref().is_some_and(|w| self.backing_scale(w.scale_factor()) >= 2.0);
@@ -608,19 +716,23 @@ impl ApplicationHandler<Tagged> for App {
                 }
             }
             WindowEvent::Focused(false) => {
-                let Some(w) = &self.window else { return };
+                let Some(w) = self.window_of(second).cloned() else { return };
                 let was_active = self.capture.active();
-                self.capture.focus_lost(w);
-                if was_active {
+                self.capture.focus_lost(&w);
+                if was_active && let Some(w) = &self.window {
                     // The toolbar shows it.
                     w.request_redraw();
                 }
                 self.release_all();
             }
             WindowEvent::Focused(true) => {
-                let Some(w) = &self.window else { return };
-                if self.capture.focus_gained(w) {
-                    self.toast("Input captured. Press Ctrl+Alt+G to release.");
+                if self.capture.active() && second != self.capture_in_second {
+                    // Capture was waiting for permission in the other window.
+                    self.end_capture();
+                }
+                let Some(w) = self.window_of(second).cloned() else { return };
+                if self.capture.focus_gained(&w) {
+                    self.toast(second, "Input captured. Press Ctrl+Alt+G to release.");
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -630,7 +742,7 @@ impl ApplicationHandler<Tagged> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed && self.connected() && self.capture.wants_click() {
-                    self.start_capture();
+                    self.start_capture(second);
                 }
                 let bit = match button {
                     MouseButton::Left => BTN_LEFT,
@@ -670,11 +782,17 @@ impl ApplicationHandler<Tagged> for App {
             self.ui_due = None;
             if let Some(w) = &self.window { w.request_redraw(); }
         }
+        if let Some(s) = &mut self.second
+            && s.ui_due.is_some_and(|t| Instant::now() >= t) {
+                s.ui_due = None;
+                s.window.request_redraw();
+            }
         if self.resize_due.is_some_and(|t| Instant::now() >= t) {
             self.resize_due = None;
             self.send_resize();
         }
-        let wake = [self.resize_due, self.retry_due, self.ui_due].into_iter().flatten().min();
+        let second_due = self.second.as_ref().and_then(|s| s.ui_due);
+        let wake = [self.resize_due, self.retry_due, self.ui_due, second_due].into_iter().flatten().min();
         el.set_control_flow(match wake {
             Some(due) => ControlFlow::WaitUntil(due),
             None => ControlFlow::Wait,
@@ -709,6 +827,7 @@ pub fn run(event_loop: &mut EventLoop<Tagged>, cfg: Config, opts: Options) -> Re
         instance,
         window: None,
         renderer: None,
+        second: None,
         session: None,
         generation: 0,
         reconnector: Reconnector::new(reconnect),
@@ -718,6 +837,7 @@ pub fn run(event_loop: &mut EventLoop<Tagged>, cfg: Config, opts: Options) -> Re
         resize_pending: false,
         resize_due: None,
         cursor_pos: None,
+        cursor_in_second: false,
         buttons: 0,
         scroll_accum: 0.0,
         modifiers: ModifiersState::empty(),
@@ -729,6 +849,7 @@ pub fn run(event_loop: &mut EventLoop<Tagged>, cfg: Config, opts: Options) -> Re
         progress: None,
         ui_due: None,
         capture,
+        capture_in_second: false,
     };
     event_loop.run_app_on_demand(&mut app)?;
     if let Some(s) = app.session.take() {

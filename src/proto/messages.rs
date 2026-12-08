@@ -98,6 +98,31 @@ impl DisplayRequest {
 /// 0x1d SetDisplayConfiguration. Used for the initial virtual display and,
 /// identically, for mid-session dynamic resolution changes.
 pub fn set_display_configuration(req: &DisplayRequest) -> Vec<u8> {
+    display_configuration(&[display_info(req, "pippin Virtual Display", true)])
+}
+
+/// SetDisplayConfiguration for two virtual displays of `req` each. The
+/// records are alike, apart from the name, and have no dynamic resolution,
+/// as Apple's viewer sends them. The host puts the displays side by side.
+pub fn set_two_displays(req: &DisplayRequest) -> Vec<u8> {
+    display_configuration(&[
+        display_info(req, "pippin Virtual Display", false),
+        display_info(req, "pippin Virtual Display 2", false),
+    ])
+}
+
+fn display_configuration(infos: &[Vec<u8>]) -> Vec<u8> {
+    let body: usize = infos.iter().map(Vec::len).sum();
+    let mut msg = vec![0x1d, 0];
+    msg.extend_from_slice(&((8 + body) as u16).to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes()); // version
+    msg.extend_from_slice(&(infos.len() as u16).to_be_bytes()); // display count
+    msg.extend_from_slice(&0u32.to_be_bytes()); // flags
+    msg.extend(infos.iter().flatten());
+    msg
+}
+
+fn display_info(req: &DisplayRequest, name: &str, dynamic: bool) -> Vec<u8> {
     const MODES: [(f64, f64); 5] =
         [(1920.0, 1080.0), (1440.0, 900.0), (1920.0, 1080.0), (1440.0, 810.0), (1312.0, 848.0)];
     let mode_count = MODES.len();
@@ -107,17 +132,16 @@ pub fn set_display_configuration(req: &DisplayRequest) -> Vec<u8> {
     let put32 = |d: &mut [u8], off: usize, v: u32| d[off..off + 4].copy_from_slice(&v.to_be_bytes());
 
     put16(&mut di, 0, di_size as u16);
-    let name = b"pippin Virtual Display";
-    di[2..2 + name.len()].copy_from_slice(name);
-    put32(&mut di, 0x7A, 1); // dynamic resolution
+    di[2..2 + name.len()].copy_from_slice(name.as_bytes());
+    put32(&mut di, 0x7A, dynamic as u32); // dynamic resolution
     put32(&mut di, 0x7E, 4); // virtual display
     di[0x82..0x86].copy_from_slice(&369.454_56_f32.to_be_bytes());
     di[0x86..0x8A].copy_from_slice(&207.818_17_f32.to_be_bytes());
     put32(&mut di, 0x8A, DisplayRequest::MAX_BACKING.0);
     put32(&mut di, 0x8E, DisplayRequest::MAX_BACKING.1);
-    put16(&mut di, 0x92, 0);
-    put16(&mut di, 0x94, 0);
-    put32(&mut di, 0x96, 7);
+    put16(&mut di, 0x92, 0); // native mode index
+    put16(&mut di, 0x94, 0); // preferred mode index
+    put32(&mut di, 0x96, 7); // rotations
     put16(&mut di, 0x9A, mode_count as u16);
 
     let sx = req.width as f64 / 1920.0;
@@ -135,14 +159,7 @@ pub fn set_display_configuration(req: &DisplayRequest) -> Vec<u8> {
         di[m + 16..m + 24].copy_from_slice(&60.0f64.to_be_bytes());
         put32(&mut di, m + 24, 0);
     }
-
-    let mut msg = vec![0x1d, 0];
-    msg.extend_from_slice(&((8 + di_size) as u16).to_be_bytes());
-    msg.extend_from_slice(&1u16.to_be_bytes()); // version
-    msg.extend_from_slice(&1u16.to_be_bytes()); // display count
-    msg.extend_from_slice(&0u32.to_be_bytes()); // flags
-    msg.extend_from_slice(&di);
-    msg
+    di
 }
 
 pub fn fbu_request(incremental: bool, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
