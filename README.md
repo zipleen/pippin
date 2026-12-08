@@ -104,6 +104,7 @@ When prompted interactively, `pippin` offers to save your password to the deskto
 | `--render-scale 0.5` | Stream at half resolution. Softens text slightly in exchange for a 75% bandwidth reduction; on a 1× display the Mac's desktop also appears twice as large. |
 | `--decoder <TYPE>` | Choose video decoder: `auto` (default), `cuda`, `vaapi`, or `software`. Use `--vaapi-device` to specify a render node. |
 | `--after-loss idr\|conceal` | On packet loss, freeze until the next keyframe (`idr`, default) or continue with visual artifacts (`conceal`). |
+| `--share-ports` | Allow another `pippin` session, to a different Mac, at the same time. Both sessions need this flag. |
 | `--no-audio` | Mute audio and instruct the Mac not to stream sound. |
 | `--swap-ctrl-cmd` | Map `Ctrl` to `⌘`. By default, `Super` is `⌘` and `Alt` is `⌥`. |
 | `-v`, `-vv` | Enable debug or trace logging (passwords and clipboard contents are never logged). |
@@ -146,7 +147,7 @@ sudo sysctl -w net.core.rmem_max=8388608
 ## Limitations
 
 * **Clipboard:** Supports text and images, but not file transfers.
-* **Single Instance / IPv4:** Media ports are fixed, limiting `pippin` to IPv4 and one active session per client machine.
+* **IPv4 / Fixed Ports:** Media ports are fixed, limiting `pippin` to IPv4 and one active session per client machine. To connect to two Macs at once, start both sessions with `--share-ports`.
 
 ## Development
 
